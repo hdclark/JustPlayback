@@ -10,6 +10,16 @@
         app:showAsAction="ifRoom|collapseActionView" />
 
     <item
+        android:id="@+id/action_tag_shuffle"
+        android:title="@string/action_tag_shuffle"
+        app:showAsAction="never" />
+
+    <item
+        android:id="@+id/action_manage_tags"
+        android:title="@string/action_manage_tags"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/sort_by_time"
         android:title="@string/sort_by_time"
         app:showAsAction="never" />

@@ -20,4 +20,25 @@
     <string name="m3u_empty">No playable files found in playlist</string>
     <string name="shortcut_shuffle_all">Shuffle all</string>
     <string name="playlist_view_title">Playlist: %s</string>
+    <string name="action_edit_tags">Tags…</string>
+    <string name="action_tag_shuffle">Shuffle by tags</string>
+    <string name="action_manage_tags">Manage tags</string>
+    <string name="new_tag">New tag…</string>
+    <string name="tag_name_hint">Tag name</string>
+    <string name="invalid_tag_name">Enter a new, non-empty tag name</string>
+    <string name="delete_tag">Delete tag</string>
+    <string name="delete_tag_message">Remove “%s” from every track? Music files and playlists will not be changed.</string>
+    <string name="tag_accessibility">Tags: %1$s. %2$s</string>
+    <string name="shuffle_only">Only selected</string>
+    <string name="shuffle_skip">Skip selected</string>
+    <string name="shuffle_only_label">Only: %s</string>
+    <string name="shuffle_skip_label">Skip: %s</string>
+    <string name="choose_tags">Select at least one tag</string>
+    <string name="no_tags">Long-press any track and choose Tags to create your first tag.</string>
+    <string name="no_tag_matches">No playable tracks match these tags</string>
+    <string name="action_trash">Move to trash</string>
+    <string name="trash_message">Move “%s” to Android’s media trash? This also removes its entries from playlists under Music and clears its tags. Restoring the file will not restore those entries or tags.</string>
+    <string name="trash_failed">Could not request trash. Refresh the library and try again.</string>
+    <string name="trashed">Moved to trash and removed from playlists</string>
+    <string name="trashed_playlist_warning">Moved to trash, but %d playlist or folder updates failed. Some entries may remain.</string>
 </resources>

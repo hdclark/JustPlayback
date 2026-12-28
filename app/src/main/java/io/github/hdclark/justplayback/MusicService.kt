@@ -54,6 +54,7 @@ class MusicService : Service(), AudioManager.OnAudioFocusChangeListener {
     var current: MusicFile? = null
         private set
     private val history: MutableList<MusicFile> = mutableListOf()
+    private var sessionLabel: String? = null
 
     private val actionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -126,12 +127,21 @@ class MusicService : Service(), AudioManager.OnAudioFocusChangeListener {
         return START_STICKY
     }
 
-    fun play(file: MusicFile, allFiles: List<MusicFile>) {
+    fun play(file: MusicFile, allFiles: List<MusicFile>, label: String? = null) {
+        sessionLabel = label
         files = allFiles
         current = file
         history.clear()
         remaining = allFiles.filter { it.id != file.id }.toMutableList().also { it.shuffle(java.util.Random()) }
         startPlayback(file)
+    }
+
+    /** A confirmed trash operation must also remove stale queued/history entries. */
+    internal fun removeFromQueue(file: MusicFile) {
+        files = files.filterNot { it.sameTrack(file) }
+        remaining.removeAll { it.sameTrack(file) }
+        history.removeAll { it.sameTrack(file) }
+        if (current?.sameTrack(file) == true) stopPlayback()
     }
 
     fun playNext() {
@@ -425,7 +435,8 @@ class MusicService : Service(), AudioManager.OnAudioFocusChangeListener {
 
     private fun formatNotificationMeta(file: MusicFile): String {
         val kb = file.size / 1024
-        return if (kb >= 1024) "%.1f MB".format(kb / 1024.0) else "$kb KB"
+        val size = if (kb >= 1024) "%.1f MB".format(kb / 1024.0) else "$kb KB"
+        return sessionLabel?.let { "$it • $size" } ?: size
     }
 
     private fun releaseWakeLockIfHeld() {

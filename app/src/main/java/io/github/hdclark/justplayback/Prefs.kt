@@ -10,6 +10,7 @@ object Prefs {
     private const val KEY_FILES = "files"
     private const val KEY_SORT = "sort_order"
     private const val KEY_EXCLUDED = "excluded_uris"
+    private const val KEY_TAGS = "tags_v1"
 
     const val SORT_TIME = 0
     const val SORT_ALPHA = 1
@@ -81,6 +82,38 @@ object Prefs {
             set
         } catch (_: Exception) {
             emptySet()
+        }
+    }
+    internal fun saveTags(context: Context, library: TagLibrary) {
+        val tags = JSONArray()
+        library.tags.forEach { tag ->
+            tags.put(JSONObject().put("name", tag.name).put("color", tag.color))
+        }
+        val assignments = JSONObject()
+        library.assignments.forEach { (key, names) ->
+            assignments.put(key, JSONArray(names.toList()))
+        }
+        val data = JSONObject().put("tags", tags).put("assignments", assignments)
+        prefs(context).edit().putString(KEY_TAGS, data.toString()).apply()
+    }
+
+    internal fun loadTags(context: Context): TagLibrary {
+        val raw = prefs(context).getString(KEY_TAGS, null) ?: return TagLibrary()
+        return try {
+            val data = JSONObject(raw)
+            val tags = data.getJSONArray("tags")
+            val definitions = (0 until tags.length()).map { index ->
+                val tag = tags.getJSONObject(index)
+                MusicTag(tag.getString("name"), tag.getInt("color"))
+            }
+            val assignments = data.getJSONObject("assignments")
+            val byTrack = assignments.keys().asSequence().associateWith { key ->
+                val names = assignments.getJSONArray(key)
+                (0 until names.length()).map { names.getString(it) }.toSet()
+            }
+            TagLibrary(definitions, byTrack)
+        } catch (_: Exception) {
+            TagLibrary()
         }
     }
 }

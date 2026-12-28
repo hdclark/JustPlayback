@@ -10,4 +10,14 @@
             android:targetClass="io.github.hdclark.justplayback.MainActivity"
             android:targetPackage="io.github.hdclark.justplayback" />
     </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutId="tag_shuffle"
+        android:shortcutShortLabel="@string/action_tag_shuffle">
+        <intent
+            android:action="io.github.hdclark.justplayback.action.TAG_SHUFFLE"
+            android:targetClass="io.github.hdclark.justplayback.MainActivity"
+            android:targetPackage="io.github.hdclark.justplayback" />
+    </shortcut>
 </shortcuts>

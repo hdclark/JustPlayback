@@ -1,8 +1,10 @@
 package io.github.hdclark.justplayback
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
@@ -20,6 +22,7 @@ import android.view.MenuItem
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SearchView
@@ -45,6 +48,9 @@ class MainActivity : AppCompatActivity() {
         /** Bottom padding for the file list, in dp, to give breathing room at the end of the list. */
         private const val LIST_BOTTOM_PADDING_DP = 8
         private const val LEGACY_PLAYLIST_DIR = "playlists"
+        private const val ACTION_TAG_SHUFFLE = "io.github.hdclark.justplayback.action.TAG_SHUFFLE"
+        private const val STATE_PENDING_TRASH = "pending_trash"
+        private const val STATE_TRASH_URI = "pending_trash_uri"
         private const val ACTION_PLAY_SHUFFLE_ALL = "io.github.hdclark.justplayback.action.PLAY_SHUFFLE_ALL"
     }
 
@@ -55,6 +61,12 @@ class MainActivity : AppCompatActivity() {
 
     private var musicService: MusicService? = null
     private var bound = false
+    private var bindingRequested = false
+    private var tagLibrary = TagLibrary()
+    private var pendingTrash: MusicFile? = null
+    private var pendingTrashUri: String? = null
+    private val pendingQueueRemovals = mutableListOf<MusicFile>()
+    private var pendingLabel: String? = null
     private var pendingFile: MusicFile? = null
     private var pendingAllFiles: List<MusicFile> = emptyList()
     private var libraryAudioFiles: List<MusicFile> = emptyList()
@@ -70,10 +82,13 @@ class MainActivity : AppCompatActivity() {
             val binder = service as MusicService.MusicBinder
             musicService = binder.getService()
             bound = true
+            pendingQueueRemovals.forEach { musicService?.removeFromQueue(it) }
+            pendingQueueRemovals.clear()
             pendingFile?.let { file ->
-                musicService?.play(file, pendingAllFiles)
+                musicService?.play(file, pendingAllFiles, pendingLabel)
                 pendingFile = null
                 pendingAllFiles = emptyList()
+                pendingLabel = null
             }
             maybePlayShuffleAll()
         }
@@ -81,6 +96,18 @@ class MainActivity : AppCompatActivity() {
         override fun onServiceDisconnected(name: ComponentName) {
             musicService = null
             bound = false
+        }
+    }
+
+    private val trashLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val file = pendingTrash
+        val trashUri = pendingTrashUri
+        pendingTrash = null
+        pendingTrashUri = null
+        if (result.resultCode == Activity.RESULT_OK && file != null) {
+            completeTrash(file, trashUri)
         }
     }
 
@@ -114,7 +141,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        shouldPlayShuffleAll = intent?.action == ACTION_PLAY_SHUFFLE_ALL
+        shouldPlayShuffleAll = savedInstanceState == null && intent?.action == ACTION_PLAY_SHUFFLE_ALL
+        @Suppress("DEPRECATION")
+        pendingTrash = savedInstanceState?.getSerializable(STATE_PENDING_TRASH) as? MusicFile
+        pendingTrashUri = savedInstanceState?.getString(STATE_TRASH_URI)
+        tagLibrary = Prefs.loadTags(this)
 
         setContentView(R.layout.activity_main)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -163,6 +194,10 @@ class MainActivity : AppCompatActivity() {
         migratePrivatePlaylists()
         loadAndDisplayFromPrefs()
 
+        if (savedInstanceState == null && intent?.action == ACTION_TAG_SHUFFLE) {
+            showTagShuffle()
+        }
+
         if (shouldPlayShuffleAll && libraryAudioFiles.isEmpty()) {
             swipeRefresh.isRefreshing = true
             checkPermissionsAndRefresh()
@@ -178,7 +213,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == ACTION_PLAY_SHUFFLE_ALL) {
+        if (intent.action == ACTION_TAG_SHUFFLE) {
+            shouldPlayShuffleAll = false
+            if (playlistViewFiles != null) closePlaylistView()
+            showTagShuffle()
+        } else if (intent.action == ACTION_PLAY_SHUFFLE_ALL) {
             shouldPlayShuffleAll = true
             maybePlayShuffleAll()
             if (libraryAudioFiles.isEmpty()) {
@@ -188,16 +227,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putSerializable(STATE_PENDING_TRASH, pendingTrash)
+        outState.putString(STATE_TRASH_URI, pendingTrashUri)
+    }
+
     override fun onStart() {
         super.onStart()
-        bindService(Intent(this, MusicService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
+        bindPlaybackService()
+    }
+
+    private fun bindPlaybackService() {
+        if (!bindingRequested) {
+            bindingRequested = bindService(Intent(this, MusicService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        if (bound) {
+        if (bindingRequested) {
             unbindService(serviceConnection)
+            bindingRequested = false
             bound = false
+            musicService = null
         }
     }
 
@@ -218,6 +271,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onOptionsItemSelected(item: MenuItem): Boolean {
+        when (item.itemId) {
+            R.id.action_tag_shuffle -> {
+                showTagShuffle()
+                return true
+            }
+            R.id.action_manage_tags -> {
+                showManageTags()
+                return true
+            }
+        }
         val sortOrder = when (item.itemId) {
             R.id.sort_by_time -> Prefs.SORT_TIME
             R.id.sort_by_name -> Prefs.SORT_ALPHA
@@ -267,7 +330,7 @@ class MainActivity : AppCompatActivity() {
             source.filter { it.name.lowercase(Locale.ROOT).contains(query) }
         }
         displayedFiles = filtered
-        adapter.updateFiles(filtered)
+        adapter.updateFiles(filtered, tagLibrary)
         supportActionBar?.title = playlistViewTitle ?: getString(R.string.app_name)
         playlistBackCallback.isEnabled = playlistViewFiles != null
     }
@@ -358,16 +421,22 @@ class MainActivity : AppCompatActivity() {
         maybePlayShuffleAll()
     }
 
+    private fun startQueue(first: MusicFile, allFiles: List<MusicFile>, label: String? = null) {
+        shouldPlayShuffleAll = false
+        ensureServiceStarted()
+        if (bound && musicService != null) {
+            musicService?.play(first, allFiles, label)
+        } else {
+            pendingFile = first
+            pendingAllFiles = allFiles
+            pendingLabel = label
+        }
+    }
+
     private fun playFile(file: MusicFile) {
         val allFiles = if (playlistViewFiles != null) displayedFiles else libraryAudioFiles
         if (allFiles.isEmpty()) return
-        ensureServiceStarted()
-        if (bound && musicService != null) {
-            musicService?.play(file, allFiles)
-        } else {
-            pendingFile = file
-            pendingAllFiles = allFiles
-        }
+        startQueue(file, allFiles)
     }
 
     private fun playM3u(file: MusicFile) {
@@ -377,13 +446,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val shuffled = resolved.shuffled(Random())
-        ensureServiceStarted()
-        if (bound && musicService != null) {
-            musicService?.play(shuffled.first(), shuffled)
-        } else {
-            pendingFile = shuffled.first()
-            pendingAllFiles = shuffled
-        }
+        startQueue(shuffled.first(), shuffled)
     }
 
     private fun resolveM3u(file: MusicFile): List<MusicFile> {
@@ -427,19 +490,244 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val items = arrayOf(
+        val indexed = libraryAudioFiles.firstOrNull { it.sameTrack(file) }
+        val canTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !indexed?.path.isNullOrBlank()
+        val items = mutableListOf(
             getString(R.string.action_remove_from_list),
-            getString(R.string.action_add_to_playlist)
+            getString(R.string.action_add_to_playlist),
+            getString(R.string.action_edit_tags)
         )
+        if (canTrash) items.add(getString(R.string.action_trash))
         AlertDialog.Builder(this)
             .setTitle(file.name)
-            .setItems(items) { _, which ->
+            .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
                     0 -> removeFromList(file)
                     1 -> addToPlaylist(file)
+                    2 -> showTagEditor(file)
+                    3 -> indexed?.let(::confirmTrash)
                 }
             }
             .show()
+    }
+
+    private fun tagLabels(tags: List<MusicTag>): Array<CharSequence> = tags.map { tag ->
+        android.text.SpannableString("●  ${tag.name}").apply {
+            setSpan(android.text.style.ForegroundColorSpan(tag.color), 0, 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }.toTypedArray<CharSequence>()
+
+    private fun saveTags() {
+        Prefs.saveTags(this, tagLibrary)
+        renderCurrentList()
+    }
+
+    private fun showTagEditor(file: MusicFile, selected: Set<String> = tagLibrary.namesFor(file)) {
+        val tags = tagLibrary.tags
+        val checked = BooleanArray(tags.size) { tags[it].name in selected }
+        fun selection() = tags.filterIndexed { index, _ -> checked[index] }.map { it.name }.toSet()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.action_edit_tags)
+            .setMultiChoiceItems(tagLabels(tags), checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                tagLibrary = tagLibrary.withAssignment(file, selection())
+                saveTags()
+            }
+            .setNeutralButton(R.string.new_tag) { _, _ ->
+                promptNewTag(file, selection())
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun promptNewTag(file: MusicFile, selected: Set<String>) {
+        val input = EditText(this).apply {
+            hint = getString(R.string.tag_name_hint)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(40))
+            setSingleLine()
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.new_tag)
+            .setView(input)
+            .setPositiveButton(R.string.action_create, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> showTagEditor(file, selected) }
+            .setOnCancelListener { showTagEditor(file, selected) }
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val name = input.text.toString().trim()
+                if (name.isEmpty() || tagLibrary.tags.any { it.name.equals(name, ignoreCase = true) }) {
+                    input.error = getString(R.string.invalid_tag_name)
+                    return@setOnClickListener
+                }
+                tagLibrary = tagLibrary.addTag(name).withAssignment(file, selected + name)
+                saveTags()
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun showTagShuffle() {
+        val tags = tagLibrary.tags
+        if (tags.isEmpty()) {
+            Toast.makeText(this, R.string.no_tags, Toast.LENGTH_LONG).show()
+            return
+        }
+        val checked = BooleanArray(tags.size)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.action_tag_shuffle)
+            .setMultiChoiceItems(tagLabels(tags), checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setPositiveButton(R.string.shuffle_only, null)
+            .setNeutralButton(R.string.shuffle_skip, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        fun begin(exclude: Boolean) {
+            val selected = tags.filterIndexed { index, _ -> checked[index] }.map { it.name }.toSet()
+            if (selected.isEmpty()) {
+                Toast.makeText(this, R.string.choose_tags, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val candidates = if (playlistViewFiles != null) playlistViewFiles.orEmpty() else libraryAudioFiles
+            val shuffled = tagLibrary.filtered(candidates, selected, exclude).shuffled()
+            if (shuffled.isEmpty()) {
+                Toast.makeText(this, R.string.no_tag_matches, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val label = getString(
+                if (exclude) R.string.shuffle_skip_label else R.string.shuffle_only_label,
+                selected.joinToString()
+            )
+            startQueue(shuffled.first(), shuffled, label)
+            dialog.dismiss()
+        }
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { begin(false) }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { begin(true) }
+        }
+        dialog.show()
+    }
+
+    private fun showManageTags() {
+        val tags = tagLibrary.tags
+        if (tags.isEmpty()) {
+            Toast.makeText(this, R.string.no_tags, Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.action_manage_tags)
+            .setItems(tagLabels(tags)) { _, which ->
+                val tag = tags[which]
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.delete_tag)
+                    .setMessage(getString(R.string.delete_tag_message, tag.name))
+                    .setPositiveButton(R.string.delete_tag) { _, _ ->
+                        tagLibrary = tagLibrary.withoutTag(tag.name)
+                        saveTags()
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun confirmTrash(file: MusicFile) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.action_trash)
+            .setMessage(getString(R.string.trash_message, file.name))
+            .setPositiveButton(R.string.action_trash) { _, _ -> requestTrash(file) }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun requestTrash(file: MusicFile) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || pendingTrash != null) return
+        try {
+            val uri = Uri.parse(file.uri)
+            // Revalidate the cached row and use the concrete storage volume URI.
+            // Never issue a destructive request for a stale MediaStore ID.
+            @Suppress("DEPRECATION")
+            val projection = arrayOf(MediaStore.Audio.Media.DATA, MediaStore.Audio.Media.VOLUME_NAME)
+            val itemUri = contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val path = cursor.getString(0)
+                val volume = cursor.getString(1)
+                if (path.isNullOrBlank() || file.path.isNullOrBlank() || volume.isNullOrBlank() ||
+                    File(path).canonicalPath != File(file.path).canonicalPath) return@use null
+                ContentUris.withAppendedId(MediaStore.Audio.Media.getContentUri(volume),
+                    ContentUris.parseId(uri))
+            } ?: throw IllegalStateException("MediaStore row changed")
+            val request = MediaStore.createTrashRequest(contentResolver, listOf(itemUri), true)
+            pendingTrash = file
+            pendingTrashUri = itemUri.toString()
+            trashLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+        } catch (_: Exception) {
+            pendingTrash = null
+            pendingTrashUri = null
+            Toast.makeText(this, R.string.trash_failed, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun completeTrash(file: MusicFile, trashUri: String?) {
+        // The system operation is complete before RESULT_OK is delivered.
+        if (bound && musicService != null) musicService?.removeFromQueue(file)
+        else pendingQueueRemovals.add(file)
+        pendingAllFiles = pendingAllFiles.filterNot { it.sameTrack(file) }
+        if (pendingFile?.sameTrack(file) == true) {
+            pendingFile = null
+            pendingAllFiles = emptyList()
+            pendingLabel = null
+        }
+        libraryAudioFiles = libraryAudioFiles.filterNot { it.sameTrack(file) }
+        // Work from the stored cache so a removal does not accidentally drop other entries.
+        Prefs.saveFiles(this, Prefs.loadFiles(this).filterNot { it.sameTrack(file) })
+        tagLibrary = tagLibrary.withAssignment(file, emptySet())
+        Prefs.saveTags(this, tagLibrary)
+        playlistViewFiles = playlistViewFiles?.filterNot { it.sameTrack(file) }
+
+        var failures = 0
+        val root = getPublicPlaylistDirectory()
+        if (root == null) {
+            failures++
+        } else {
+            try {
+                val rootPath = root.canonicalFile.toPath()
+                root.canonicalFile.walkTopDown()
+                    .onEnter { dir ->
+                        val safe = runCatching { dir.canonicalFile == dir.absoluteFile }.getOrDefault(false)
+                        if (!safe) failures++
+                        safe
+                    }
+                    .onFail { _, _ -> failures++ }
+                    .filter { it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("m3u", "m3u8") }
+                    .forEach { playlist ->
+                        try {
+                            if (!playlist.canonicalFile.toPath().startsWith(rootPath) ||
+                                playlist.canonicalFile != playlist.absoluteFile) {
+                                failures++
+                            } else if (prunePlaylistFile(playlist, file, trashUri)) {
+                                MediaScannerConnection.scanFile(this, arrayOf(playlist.absolutePath), null, null)
+                            }
+                        } catch (_: Exception) {
+                            failures++
+                        }
+                    }
+            } catch (_: Exception) {
+                failures++
+            }
+        }
+        libraryFiles = libraryAudioFiles + loadPublicPlaylists()
+        renderCurrentList()
+        Toast.makeText(this,
+            if (failures == 0) getString(R.string.trashed)
+            else getString(R.string.trashed_playlist_warning, failures),
+            Toast.LENGTH_LONG).show()
     }
 
     private fun removeFromList(file: MusicFile) {
@@ -530,9 +818,7 @@ class MainActivity : AppCompatActivity() {
     private fun ensureServiceStarted() {
         val intent = Intent(this, MusicService::class.java)
         startForegroundService(intent)
-        if (!bound) {
-            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        }
+        bindPlaybackService()
     }
 
     private fun openPlaylistView(file: MusicFile) {
