@@ -1,5 +1,9 @@
 package io.github.hdclark.justplayback
 
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -17,6 +21,8 @@ class MusicAdapter(
     private val onClick: (MusicFile) -> Unit,
     private val onLongClick: (MusicFile) -> Unit
 ) : RecyclerView.Adapter<MusicAdapter.ViewHolder>() {
+
+    private var tags = TagLibrary()
 
     private val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
 
@@ -46,19 +52,34 @@ class MusicAdapter(
         } else {
             ""
         }
-        holder.meta.text = if (file.isM3u) {
+        val metadata = if (file.isM3u) {
             holder.itemView.context.getString(R.string.meta_playlist)
         } else {
             "$sizeStr • $dateStr"
         }
+        val fileTags = if (file.isM3u) emptyList() else tags.tagsFor(file)
+        holder.meta.text = SpannableStringBuilder().apply {
+            fileTags.take(6).forEach { tag ->
+                val start = length
+                append("● ")
+                setSpan(ForegroundColorSpan(tag.color), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(RelativeSizeSpan(0.65f), start, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (fileTags.size > 6) append("+${fileTags.size - 6} ")
+            append(metadata)
+        }
+        holder.meta.contentDescription = if (fileTags.isEmpty()) null else
+            holder.itemView.context.getString(R.string.tag_accessibility,
+                fileTags.joinToString { it.name }, metadata)
         holder.itemView.setOnClickListener { onClick(file) }
         holder.itemView.setOnLongClickListener { onLongClick(file); true }
     }
 
     override fun getItemCount(): Int = files.size
 
-    fun updateFiles(newFiles: List<MusicFile>) {
+    internal fun updateFiles(newFiles: List<MusicFile>, tagLibrary: TagLibrary) {
         files = newFiles
+        tags = tagLibrary
         notifyDataSetChanged()
     }
 
