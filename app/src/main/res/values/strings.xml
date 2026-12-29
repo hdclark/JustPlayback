@@ -41,4 +41,11 @@
     <string name="trash_failed">Could not request trash. Refresh the library and try again.</string>
     <string name="trashed">Moved to trash and removed from playlists</string>
     <string name="trashed_playlist_warning">Moved to trash, but %d playlist or folder updates failed. Some entries may remain.</string>
+    <string name="action_check_backup">Check backup</string>
+    <string name="backup_ready">Settings backed up to Music/JustPlayback.json.</string>
+    <string name="backup_restored">Settings restored from Music/JustPlayback.json.</string>
+    <string name="backup_unavailable">Settings backup unavailable. Grant file access and pull to refresh before uninstalling.</string>
+    <string name="backup_invalid">Settings backup unreadable or invalid. Keep a copy of Music/JustPlayback.json and move it aside before retrying. It was not overwritten.</string>
+    <string name="backup_conflict">Settings backup conflicts with unsynced local changes. Keep a copy of Music/JustPlayback.json and move it aside before retrying. It was not overwritten.</string>
+    <string name="backup_save_failed">Settings backup could not be saved. Do not uninstall yet. Check storage and pull to refresh.</string>
 </resources>

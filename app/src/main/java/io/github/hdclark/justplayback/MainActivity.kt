@@ -51,6 +51,8 @@ class MainActivity : AppCompatActivity() {
         private const val ACTION_TAG_SHUFFLE = "io.github.hdclark.justplayback.action.TAG_SHUFFLE"
         private const val STATE_PENDING_TRASH = "pending_trash"
         private const val STATE_TRASH_URI = "pending_trash_uri"
+        private const val STATE_SHUFFLE_ALL = "pending_shuffle_all"
+        private const val STATE_TAG_SHUFFLE = "pending_tag_shuffle"
         private const val ACTION_PLAY_SHUFFLE_ALL = "io.github.hdclark.justplayback.action.PLAY_SHUFFLE_ALL"
     }
 
@@ -76,6 +78,8 @@ class MainActivity : AppCompatActivity() {
     private var displayedFiles: List<MusicFile> = emptyList()
     private var searchQuery = ""
     private var shouldPlayShuffleAll = false
+    private var shouldShowTagShuffle = false
+    private var notificationPermissionRequested = false
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -117,16 +121,7 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val storagePermission = storagePermission()
-        val storageGranted = permissions[storagePermission] ?: hasMediaReadPermission()
-        if (storageGranted) {
-            refreshFromMediaStore()
-        } else {
-            Toast.makeText(this, R.string.permission_denied, Toast.LENGTH_LONG).show()
-            swipeRefresh.isRefreshing = false
-        }
-    }
+    ) { finishStorageRefresh() }
 
     private val manageStoragePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -134,14 +129,19 @@ class MainActivity : AppCompatActivity() {
         if (hasManageExternalStoragePermission()) {
             checkPermissionsAndRefresh()
         } else {
-            Toast.makeText(this, R.string.permission_denied, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.backup_unavailable, Toast.LENGTH_LONG).show()
             swipeRefresh.isRefreshing = false
+            maybeShowTagShuffle()
+            maybeRequestNotificationPermission()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        shouldPlayShuffleAll = savedInstanceState == null && intent?.action == ACTION_PLAY_SHUFFLE_ALL
+        shouldPlayShuffleAll = savedInstanceState?.getBoolean(STATE_SHUFFLE_ALL)
+            ?: (intent?.action == ACTION_PLAY_SHUFFLE_ALL)
+        shouldShowTagShuffle = savedInstanceState?.getBoolean(STATE_TAG_SHUFFLE)
+            ?: (intent?.action == ACTION_TAG_SHUFFLE)
         @Suppress("DEPRECATION")
         pendingTrash = savedInstanceState?.getSerializable(STATE_PENDING_TRASH) as? MusicFile
         pendingTrashUri = savedInstanceState?.getString(STATE_TRASH_URI)
@@ -191,23 +191,38 @@ class MainActivity : AppCompatActivity() {
         }
         onBackPressedDispatcher.addCallback(this, playlistBackCallback)
 
-        migratePrivatePlaylists()
+        // Read the shared backup before rendering cached settings or launching a shuffle.
+        val hasBackupAccess = Prefs.hasBackupStorageAccess(this)
+        val backup = if (hasBackupAccess) synchronizeSettings() else BackupStatus.UNAVAILABLE
+        if (hasBackupAccess) migratePrivatePlaylists()
         loadAndDisplayFromPrefs()
 
-        if (savedInstanceState == null && intent?.action == ACTION_TAG_SHUFFLE) {
-            showTagShuffle()
-        }
-
-        if (shouldPlayShuffleAll && libraryAudioFiles.isEmpty()) {
+        val shortcutNeedsLibrary = (shouldPlayShuffleAll || shouldShowTagShuffle) && libraryAudioFiles.isEmpty()
+        val shouldAskStorage = !Prefs.hasAskedStorageSetup(this)
+        val needsRefresh = !Prefs.hasCachedFiles(this) || shortcutNeedsLibrary || backup == BackupStatus.RESTORED
+        if (savedInstanceState == null &&
+            (shouldAskStorage || shortcutNeedsLibrary || (needsRefresh && hasBackupAccess))) {
             swipeRefresh.isRefreshing = true
             checkPermissionsAndRefresh()
+        } else if (savedInstanceState == null) {
+            maybeShowTagShuffle()
+            maybeRequestNotificationPermission()
         }
+    }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+    private fun maybeRequestNotificationPermission() {
+        if (!notificationPermissionRequested && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            notificationPermissionRequested = true
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    private fun maybeShowTagShuffle() {
+        if (!shouldShowTagShuffle) return
+        shouldShowTagShuffle = false
+        showTagShuffle()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -215,10 +230,27 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         if (intent.action == ACTION_TAG_SHUFFLE) {
             shouldPlayShuffleAll = false
+            shouldShowTagShuffle = true
             if (playlistViewFiles != null) closePlaylistView()
-            showTagShuffle()
+            if (libraryAudioFiles.isEmpty()) {
+                swipeRefresh.isRefreshing = true
+                checkPermissionsAndRefresh()
+            } else {
+                if (synchronizeSettings() == BackupStatus.RESTORED && hasMediaReadPermission()) {
+                    swipeRefresh.isRefreshing = true
+                    refreshFromMediaStore()
+                } else {
+                    maybeShowTagShuffle()
+                }
+            }
         } else if (intent.action == ACTION_PLAY_SHUFFLE_ALL) {
+            shouldShowTagShuffle = false
             shouldPlayShuffleAll = true
+            if (Prefs.hasBackupStorageAccess(this) && synchronizeSettings() == BackupStatus.RESTORED) {
+                swipeRefresh.isRefreshing = true
+                checkPermissionsAndRefresh()
+                return
+            }
             maybePlayShuffleAll()
             if (libraryAudioFiles.isEmpty()) {
                 swipeRefresh.isRefreshing = true
@@ -231,6 +263,8 @@ class MainActivity : AppCompatActivity() {
         super.onSaveInstanceState(outState)
         outState.putSerializable(STATE_PENDING_TRASH, pendingTrash)
         outState.putString(STATE_TRASH_URI, pendingTrashUri)
+        outState.putBoolean(STATE_SHUFFLE_ALL, shouldPlayShuffleAll)
+        outState.putBoolean(STATE_TAG_SHUFFLE, shouldShowTagShuffle)
     }
 
     override fun onStart() {
@@ -277,7 +311,15 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             R.id.action_manage_tags -> {
-                showManageTags()
+                if (prepareSettingsEdit()) showManageTags()
+                return true
+            }
+            R.id.action_check_backup -> {
+                val status = synchronizeSettings(showSuccess = true)
+                if (status == BackupStatus.RESTORED && hasMediaReadPermission()) {
+                    swipeRefresh.isRefreshing = true
+                    refreshFromMediaStore()
+                }
                 return true
             }
         }
@@ -287,8 +329,10 @@ class MainActivity : AppCompatActivity() {
             R.id.sort_by_size -> Prefs.SORT_SIZE
             else -> return super.onOptionsItemSelected(item)
         }
-        Prefs.saveSortOrder(this, sortOrder)
-        renderCurrentList()
+        if (prepareSettingsEdit()) {
+            reportBackupStatus(Prefs.saveSortOrder(this, sortOrder))
+            renderCurrentList()
+        }
         return true
     }
 
@@ -335,18 +379,82 @@ class MainActivity : AppCompatActivity() {
         playlistBackCallback.isEnabled = playlistViewFiles != null
     }
 
+    private fun reportBackupStatus(status: BackupStatus, showSuccess: Boolean = false) {
+        val message = when (status) {
+            BackupStatus.READY -> if (showSuccess) R.string.backup_ready else return
+            BackupStatus.RESTORED -> R.string.backup_restored
+            BackupStatus.UNAVAILABLE -> R.string.backup_unavailable
+            BackupStatus.INVALID -> R.string.backup_invalid
+            BackupStatus.CONFLICT -> R.string.backup_conflict
+            BackupStatus.SAVE_FAILED -> R.string.backup_save_failed
+        }
+        if (showSuccess && !status.success) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.action_check_backup)
+                .setMessage(message)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+        } else {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun synchronizeSettings(showSuccess: Boolean = false): BackupStatus {
+        val status = Prefs.syncBackup(this)
+        if (status.success) {
+            val restoredTags = Prefs.loadTags(this)
+            if (status == BackupStatus.RESTORED || restoredTags != tagLibrary) {
+                tagLibrary = restoredTags
+                loadAndDisplayFromPrefs()
+                renderCurrentList()
+            }
+        }
+        reportBackupStatus(status, showSuccess)
+        return status
+    }
+
+    // Do not start a settings edit before reading a possible backup from a previous install.
+    // Playback itself never depends on backup availability.
+    private fun prepareSettingsEdit(): Boolean {
+        val status = synchronizeSettings()
+        if (status == BackupStatus.RESTORED && hasMediaReadPermission()) {
+            // A restored exclusion list may differ from the current cached index.
+            swipeRefresh.isRefreshing = true
+            refreshFromMediaStore()
+        }
+        return status.success
+    }
+
     private fun checkPermissionsAndRefresh() {
+        Prefs.markAskedStorageSetup(this)
         if (!hasManageExternalStoragePermission()) {
             requestManageExternalStoragePermission()
             return
         }
 
-        val storagePermission = storagePermission()
+        val missing = mutableListOf<String>()
+        if (!hasMediaReadPermission()) missing.add(storagePermission())
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+        if (missing.isEmpty()) finishStorageRefresh()
+        else permissionLauncher.launch(missing.toTypedArray())
+    }
+
+    private fun finishStorageRefresh() {
+        // Reconcile as soon as permissions arrive, before scanning or filtering the library.
+        synchronizeSettings()
+        if (Prefs.hasBackupStorageAccess(this)) migratePrivatePlaylists()
         if (hasMediaReadPermission()) {
             refreshFromMediaStore()
         } else {
-            permissionLauncher.launch(arrayOf(storagePermission))
+            Toast.makeText(this, R.string.permission_denied, Toast.LENGTH_LONG).show()
+            swipeRefresh.isRefreshing = false
+            maybeShowTagShuffle()
         }
+        maybeRequestNotificationPermission()
     }
 
     private fun refreshFromMediaStore() {
@@ -419,6 +527,7 @@ class MainActivity : AppCompatActivity() {
         }
         swipeRefresh.isRefreshing = false
         maybePlayShuffleAll()
+        maybeShowTagShuffle()
     }
 
     private fun startQueue(first: MusicFile, allFiles: List<MusicFile>, label: String? = null) {
@@ -502,10 +611,10 @@ class MainActivity : AppCompatActivity() {
             .setTitle(file.name)
             .setItems(items.toTypedArray()) { _, which ->
                 when (which) {
-                    0 -> removeFromList(file)
+                    0 -> if (prepareSettingsEdit()) removeFromList(file)
                     1 -> addToPlaylist(file)
-                    2 -> showTagEditor(file)
-                    3 -> indexed?.let(::confirmTrash)
+                    2 -> if (prepareSettingsEdit()) showTagEditor(file)
+                    3 -> if (prepareSettingsEdit()) indexed?.let(::confirmTrash)
                 }
             }
             .show()
@@ -519,7 +628,7 @@ class MainActivity : AppCompatActivity() {
     }.toTypedArray<CharSequence>()
 
     private fun saveTags() {
-        Prefs.saveTags(this, tagLibrary)
+        reportBackupStatus(Prefs.saveTags(this, tagLibrary))
         renderCurrentList()
     }
 
@@ -688,7 +797,7 @@ class MainActivity : AppCompatActivity() {
         // Work from the stored cache so a removal does not accidentally drop other entries.
         Prefs.saveFiles(this, Prefs.loadFiles(this).filterNot { it.sameTrack(file) })
         tagLibrary = tagLibrary.withAssignment(file, emptySet())
-        Prefs.saveTags(this, tagLibrary)
+        val backupStatus = Prefs.saveTags(this, tagLibrary)
         playlistViewFiles = playlistViewFiles?.filterNot { it.sameTrack(file) }
 
         var failures = 0
@@ -728,18 +837,20 @@ class MainActivity : AppCompatActivity() {
             if (failures == 0) getString(R.string.trashed)
             else getString(R.string.trashed_playlist_warning, failures),
             Toast.LENGTH_LONG).show()
+        reportBackupStatus(backupStatus)
     }
 
     private fun removeFromList(file: MusicFile) {
         val excluded = Prefs.loadExcluded(this).toMutableSet()
         excluded.add(file.uri)
-        Prefs.saveExcluded(this, excluded)
+        val backupStatus = Prefs.saveExcluded(this, excluded)
         loadAndDisplayFromPrefs()
         playlistViewFiles = playlistViewFiles?.filter { it.uri != file.uri }
         if (playlistViewFiles != null) {
             renderCurrentList()
         }
         Toast.makeText(this, R.string.removed_from_list, Toast.LENGTH_SHORT).show()
+        reportBackupStatus(backupStatus)
     }
 
     private fun addToPlaylist(file: MusicFile) {

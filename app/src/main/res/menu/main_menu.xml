@@ -20,6 +20,11 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/action_check_backup"
+        android:title="@string/action_check_backup"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/sort_by_time"
         android:title="@string/sort_by_time"
         app:showAsAction="never" />
